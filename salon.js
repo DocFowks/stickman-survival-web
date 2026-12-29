@@ -413,7 +413,7 @@
 			const players = this.mates.size + 1;
 			if (now - this.shown < SHOW && players === this.players) return;
 			Object.assign(this, { shown: now, players });
-			this.cry({ ...this.card, code: this.name, players, seats: this.seats });
+			this.cry({ ...this.card, code: this.name, players, seats: Math.min(this.card.seats || SEATS, this.seats) }); // un duel n'a que deux places
 		}
 
 		cry(said) {
