@@ -1,4 +1,4 @@
-// Le rendez-vous des parties en ligne sans serveur à nous : deux pages se trouvent par des relais publics (Nostr, NIP-01), le temps
+// Le rendez-vous des parties en ligne sans serveur à nous : les pages d'un salon se trouvent par des relais publics (Nostr, NIP-01), le temps
 // d'échanger de quoi se relier de machine à machine. Rien de la partie n'y passe. Il parle au jeu comme le ferait meet.mjs
 // (`in`, `peer`, `signal`, `no`, `over`) : src/game/net/room.gd ne voit presque pas la différence. Détails : docs/en_ligne.md.
 //
@@ -7,6 +7,8 @@
 // Aucune horloge ici : le jeu appelle tick(), même caché derrière un autre onglet.
 (() => {
 	const KIND = 24_757; // événement éphémère : transmis, jamais gardé
+	const KIND_LIST = 24_758; // l'annonce d'un salon public
+	const SEATS = 4; // places d'un salon, au plus
 	const SIGNS = 'CDFGHJKMNPQRTVWXY34679'; // les mêmes que meet.mjs
 	const LENGTH = 6;
 	const ROUNDS = 250_000; // tours de calcul pour tirer la clé du code
@@ -19,6 +21,12 @@
 	const PULSE = 40_000; // ms : un hôte seul vérifie que les relais l'entendent encore
 	const GAP = 1500; // ms à attendre un message manquant avant de s'en passer
 	const HOLD = 120; // s où l'on attend un absent
+	const SILENT = 100_000; // ms sans un mot d'un relais : sa ligne est morte
+	const SHOW = 5000; // ms entre deux annonces d'un salon public
+	const FORGET = 15_000; // ms sans annonce : il n'est plus dans la liste
+	const STALE = 300; // s d'écart d'horloge admis pour une annonce
+	const CROWD = 60; // salons dans la liste, au plus
+	const CODE = new RegExp(`^[${SIGNS}]{${LENGTH}}$`);
 
 	// --- La courbe secp256k1, que les relais exigent pour signer (BIP 340) et que les navigateurs n'ont pas ---
 	const P = 2n ** 256n - 2n ** 32n - 977n;
@@ -56,12 +64,16 @@
 		const x = mod(r * r - hhh - 2n * v);
 		return [x, mod(r * (v - x) - sa * hhh), h * a[2] * b[2] % P];
 	}
-	function times(point, k) {
+	const times = (point, k) => affine(multiple(point, k));
+	function multiple(point, k) {
 		let result = [0n, 1n, 0n];
 		for (; k > 0n; k >>= 1n) {
 			if (k & 1n) result = add(result, point);
 			point = double(point);
 		}
+		return result;
+	}
+	function affine(result) {
 		if (result[2] === 0n) return null;
 		const inverse = power(result[2], P - 2n);
 		const square = inverse * inverse % P;
@@ -104,6 +116,17 @@
 		return hex(join(wide(x), wide(mod(k + e * who.d, N))));
 	}
 
+	/** La signature est-elle bien celle de cet auteur ? */
+	async function verify(id, digest, sig) {
+		if (!/^[0-9a-f]{128}$/.test(sig)) return false;
+		const [r, s] = [BigInt(`0x${sig.slice(0, 64)}`), BigInt(`0x${sig.slice(64)}`)];
+		const point = lift(BigInt(`0x${id}`));
+		if (!point || r >= P || s >= N) return false;
+		const e = mod(number(await tagged('BIP0340/challenge', wide(r), bytesOf(id), digest)), N);
+		const found = affine(add(multiple(G, s), multiple(point, mod(N - e, N))));
+		return found !== null && !(found[1] & 1n) && found[0] === r;
+	}
+
 	const aes = (bytes) => subtle.importKey('raw', bytes, 'AES-GCM', false, ['encrypt', 'decrypt']);
 	/** Du code au sujet et à la clé : lent exprès, un code n'a que six signes. */
 	async function room(code) {
@@ -133,127 +156,21 @@
 	const isFlat = (value) => typeof value === 'object' && value !== null && !Array.isArray(value) && Object.keys(value).length <= 8 && Object.values(value).every((one) => ['string', 'number'].includes(typeof one));
 	const reason = (why) => (/^[a-z_]{1,24}$/.test(why) ? why : 'left');
 
-	class Meeting {
-		constructor(urls) {
-			this.links = urls.map((url) => ({ url, line: null, open: false, again: 0, misses: 0, heard: 0 }));
-			this.told = []; // pour le jeu
-			this.code = 0; // comme WebSocket.close : 4001, la place a été prise dans un autre onglet
-			this.ended = false;
-			this.run = hex(random(8)); // cette page-ci : rechargée, elle en a un autre
-			this.born = Date.now();
-			this.who = null;
-			this.other = '';
-			this.others = { run: '', born: 0, here: false, seen: 0, next: 0, kept: new Map(), gap: 0 };
-			this.seat = -1;
-			this.seated = false;
-			this.linked = false; // le direct tient : plus rien à dire aux relais
-			this.list = []; // signaux à envoyer, groupés
-			this.count = 0;
+	/** Les lignes vers les relais : elles se rouvrent seules, et disent aux nouveaux venus ce qui vient d'être dit. */
+	class Lines {
+		constructor(urls, name, filter, heard) {
+			this.all = urls.map((url) => ({ url, line: null, open: false, again: 0, misses: 0, heard: 0 }));
+			Object.assign(this, { name, filter, heard });
 			this.recent = []; // pour un relais qui s'ouvre juste après
-			this.known = new Set();
-			this.beaten = 0;
-			this.looked = 0;
 			this.reached = 0; // depuis quand un relais répond
-			this.echo = false; // un relais nous a rendu notre propre message : il fait passer les nôtres
-			this.inbox = Promise.resolve();
-			this.outbox = Promise.resolve();
+			this.ended = false;
 		}
 
-		// --- Le jeu ---
-
-		tell(said) { this.told.push(JSON.stringify(said)); }
-		hear() { return this.told.shift() ?? ''; }
-		waiting() { return this.told.length; }
-
-		say(text) {
-			const wish = JSON.parse(text);
-			if (wish.do === 'signal') this.list.push(wish.data);
-			else if (wish.do === 'linked') {
-				this.linked = wish.on === true;
-				this.others.seen = Date.now();
-				this.beaten = 0;
-			} else if (wish.do === 'leave') this.whisper({ do: 'bye', why: reason(wish.why) });
-			else this.begin(wish).catch((error) => { console.error(error); this.stop('no', 'unreachable'); });
-		}
-
-		async begin(wish) {
-			let secret = random(32);
-			this.edition = String(wish.edition ?? '').slice(0, 64);
-			if (wish.do === 'host') this.name = Array.from({ length: LENGTH }, () => SIGNS[this.dice(SIGNS.length)]).join('');
-			else this.name = String(wish.code ?? '');
-			this.seat = wish.do === 'join' ? 1 : 0;
-			this.returning = wish.do === 'back';
-			if (this.returning) {
-				const kept = /^([hg])\.([0-9a-f]{64})\.([0-9a-f]{64})?\.(.*)$/.exec(wish.key);
-				if (!kept) return this.stop('no', 'unknown');
-				this.seat = kept[1] === 'h' ? 0 : 1;
-				secret = bytesOf(kept[2]);
-				this.other = kept[3] ?? '';
-				this.edition = kept[4];
-			}
-			this.who = identity(secret);
-			if (!this.who) return this.stop('no', 'unknown');
-			this.room = await room(this.name);
-			if (this.other) this.pair = await shared(this.who, this.other, this.room.raw);
-			if (this.ended) return;
-			this.ready = true;
-			this.tick(true);
-		}
-
-		dice(sides) { // sans pencher vers les premiers
-			for (;;) { const [value] = random(1); if (value < 256 - 256 % sides) return value % sides; }
-		}
-
-		key() { return `${this.seat === 0 ? 'h' : 'g'}.${hex(this.who.secret)}.${this.other}.${this.edition}`; }
-
-		sit(here) {
-			this.seated = true;
-			this.tell({ say: 'in', code: this.name, key: this.key(), host: this.seat === 0, here, hold: HOLD, site: '' });
-		}
-
-		stop(say, why) {
-			if (this.ended) return;
-			this.tell({ say, why });
-			this.close();
-		}
-
-		close(code = 1000) {
-			if (this.ended) return;
-			this.ended = true;
-			this.code = code;
-			// Nos derniers mots se chiffrent encore : les lignes se ferment juste après.
-			this.outbox.finally(() => setTimeout(() => { for (const link of this.links) link.line?.close(); }, 400));
-		}
-
-		// --- Les relais ---
-
-		tick(now_too = false) {
-			const now = Date.now();
-			if (this.ended || !this.ready || (!now_too && now - this.looked < 100)) return;
-			this.looked = now;
-			for (const link of this.links) {
+		tick(now) {
+			for (const link of this.all) {
 				if (!link.line && now >= link.again) this.dial(link);
-				else if (link.open && now - link.heard > PULSE * 2.5) link.line.close(); // une ligne morte ne le dit pas toujours
+				else if (link.open && now - link.heard > SILENT) link.line.close(); // une ligne morte ne le dit pas toujours
 			}
-			const beat = (every) => { if (now - this.beaten < every) return false; this.beaten = now; return true; };
-			const { others } = this;
-			if (!this.reached) return;
-			if (!this.seated) {
-				if (this.seat === 1 && !this.returning) {
-					if (now - this.born > GIVE_UP && now - this.reached > 1500) this.stop('no', 'unknown');
-					else if (beat(KNOCK)) this.shout({ do: 'knock', edition: this.edition });
-				} else {
-					if (beat(KNOCK)) this.shout({ do: 'here' });
-					if (this.echo || now - this.reached > 2500) { this.sit(false); this.waited = now; }
-				}
-				return;
-			}
-			if (this.list.length && this.other) this.whisper({ do: 'signal', n: this.count++, list: this.list.splice(0, 40) });
-			if (others.gap && now - others.gap > GAP) { others.next = Math.min(...others.kept.keys()); this.deliver(); }
-			if (!this.other || this.linked) { if (beat(PULSE)) this.shout({ do: 'here' }); return; }
-			if (beat(HERE)) this.shout({ do: 'here' });
-			if (others.here && now - others.seen > ABSENT) { others.here = false; this.tell({ say: 'peer', here: false }); }
-			if (this.returning && !others.run && now - this.waited > LOST) this.stop('over', 'gone');
 		}
 
 		dial(link) {
@@ -269,7 +186,7 @@
 			line.onopen = () => {
 				if (this.ended) return line.close();
 				Object.assign(link, { open: true, heard: Date.now() });
-				line.send(JSON.stringify(['REQ', 'salon', { kinds: [KIND], '#t': [this.room.topic] }]));
+				line.send(JSON.stringify(['REQ', this.name, this.filter]));
 				for (const { text, at } of this.recent) if (Date.now() - at < 8000) line.send(text);
 			};
 			line.onclose = lost;
@@ -282,41 +199,243 @@
 				if (!Array.isArray(said)) return;
 				if (said[0] === 'EOSE') { link.misses = 0; this.reached ||= Date.now(); }
 				else if (said[0] === 'CLOSED') { link.misses = 5; line.close(); } // celui-ci ne veut pas de nous
-				else if (said[0] === 'EVENT') this.inbox = this.inbox.then(() => this.take(said[2])).catch((error) => console.error(error));
+				else if (said[0] === 'EVENT' && typeof said[2] === 'object' && said[2] !== null) this.heard(said[2]);
 			};
 		}
 
-		/** À qui a le code. */
-		shout(said) { this.post(said, ''); }
-		/** À l'autre page seulement. */
-		whisper(said, to = this.other, pair = this.pair) { if (to && pair) this.post(said, to, pair); }
+		/** `keep` : le redire à un relais qui s'ouvre dans les huit secondes. */
+		send(text, keep = true) {
+			if (keep) this.recent = [...this.recent, { text, at: Date.now() }].slice(-8);
+			for (const link of this.all) if (link.open && link.line.readyState === 1) link.line.send(text);
+		}
 
-		post(said, to, pair) {
+		close() {
+			this.ended = true;
+			for (const link of this.all) link.line?.close();
+		}
+	}
+
+	const digestOf = (event) => sha(utf8.encode(JSON.stringify([0, event.pubkey, event.created_at, event.kind, event.tags, event.content])));
+	/** Un événement signé, prêt à partir. */
+	async function signed(who, kind, tags, content) {
+		const event = { pubkey: who.id, created_at: Math.floor(Date.now() / 1000), kind, tags, content };
+		const digest = await digestOf(event);
+		return JSON.stringify(['EVENT', { id: hex(digest), ...event, sig: await sign(who, digest) }]);
+	}
+	/** Le sujet où s'annoncent les salons publics de cette version du jeu. */
+	const square = async (edition) => hex(await sha(utf8.encode(`stickman-survival/salons/v1/${edition}`))).slice(0, 32);
+
+	/** L'autre bout, vu d'ici : un invité pour l'hôte, l'hôte pour un invité. */
+	class Mate {
+		constructor(id, pair) {
+			Object.assign(this, { id, pair, run: '', born: 0, here: false, seen: 0, next: 0, kept: new Map(), gap: 0 });
+			this.linked = false; // le direct tient : plus rien à dire aux relais
+			this.list = []; // signaux à lui envoyer, groupés
+			this.count = 0;
+		}
+	}
+
+	class Meeting {
+		constructor(urls) {
+			this.urls = urls;
+			this.told = []; // pour le jeu
+			this.code = 0; // comme WebSocket.close : 4001, la place a été prise dans un autre onglet
+			this.ended = false;
+			this.run = hex(random(8)); // cette page-ci : rechargée, elle en a un autre
+			this.born = Date.now();
+			this.who = null;
+			this.seats = 2;
+			this.mates = new Map(); // place → Mate ; l'hôte tient la place 0
+			this.banned = new Set(); // marques de ceux que l'hôte a exclus
+			this.shut = false; // une partie est en cours : seuls ceux qui en sont peuvent revenir
+			this.card = null; // salon public : ce qui s'en annonce
+			this.shown = 0;
+			this.seat = -1;
+			this.seated = false;
+			this.known = new Set();
+			this.beaten = 0;
+			this.looked = 0;
+			this.echo = false; // un relais nous a rendu notre propre message : il fait passer les nôtres
+			this.inbox = Promise.resolve();
+			this.outbox = Promise.resolve();
+		}
+
+		// --- Le jeu ---
+
+		tell(said) { this.told.push(JSON.stringify(said)); }
+		hear() { return this.told.shift() ?? ''; }
+		waiting() { return this.told.length; }
+
+		say(text) {
+			const wish = JSON.parse(text);
+			const mate = this.mates.get(wish.to ?? 0);
+			if (wish.do === 'signal') mate?.list.push(wish.data);
+			else if (wish.do === 'linked') {
+				if (mate) Object.assign(mate, { linked: wish.on === true, seen: Date.now() });
+				this.beaten = 0;
+			} else if (wish.do === 'free') this.free(wish.to, reason(wish.why), wish.ban === true);
+			else if (wish.do === 'shut') this.shut = wish.on === true;
+			else if (wish.do === 'show') this.show(wish.card);
+			else if (wish.do === 'leave') {
+				this.show(null);
+				for (const one of this.mates.values()) this.whisper({ do: 'bye', why: reason(wish.why) }, one);
+			} else this.begin(wish).catch((error) => { console.error(error); this.stop('no', 'unreachable'); });
+		}
+
+		async begin(wish) {
+			let secret = random(32);
+			this.edition = String(wish.edition ?? '').slice(0, 64);
+			this.mark = String(wish.mark ?? '').slice(0, 64);
+			if (wish.do === 'host') {
+				this.name = Array.from({ length: LENGTH }, () => SIGNS[this.dice(SIGNS.length)]).join('');
+				this.seats = Math.min(Math.max(Number(wish.seats) || 2, 2), SEATS);
+			} else this.name = String(wish.code ?? '');
+			if (wish.do !== 'join') this.seat = 0;
+			this.returning = wish.do === 'back';
+			let ids = [];
+			if (this.returning) {
+				const kept = /^([0-3])\.([2-4])\.([0-9a-f]{64})\.([0-9a-f,]*)\.(.*)$/.exec(wish.key);
+				if (!kept) return this.stop('no', 'unknown');
+				this.seat = Number(kept[1]);
+				this.seats = Number(kept[2]);
+				secret = bytesOf(kept[3]);
+				ids = kept[4].split(',');
+				this.edition = kept[5];
+			}
+			this.who = identity(secret);
+			if (!this.who) return this.stop('no', 'unknown');
+			this.room = await room(this.name);
+			this.square = await square(this.edition);
+			for (const [n, id] of ids.entries()) {
+				const pair = isKey(id) && await shared(this.who, id, this.room.raw);
+				if (pair) this.mates.set(this.seat === 0 ? n + 1 : 0, new Mate(id, pair));
+			}
+			if (this.ended) return;
+			this.lines = new Lines(this.urls, 'salon', { kinds: [KIND], '#t': [this.room.topic] },
+				(event) => { this.inbox = this.inbox.then(() => this.take(event)).catch((error) => console.error(error)); });
+			this.ready = true;
+			this.tick(true);
+		}
+
+		dice(sides) { // sans pencher vers les premiers
+			for (;;) { const [value] = random(1); if (value < 256 - 256 % sides) return value % sides; }
+		}
+
+		key() {
+			const ids = this.seat === 0 ? Array.from({ length: this.seats - 1 }, (_, n) => this.mates.get(n + 1)?.id ?? '') : [this.mates.get(0).id];
+			return `${this.seat}.${this.seats}.${hex(this.who.secret)}.${ids.join(',')}.${this.edition}`;
+		}
+
+		sit() {
+			this.seated = true;
+			this.tell({ say: 'in', code: this.name, key: this.key(), seat: this.seat, seats: this.seats, hold: HOLD });
+			for (const [who, mate] of this.mates) {
+				if (mate.here) this.tell({ say: 'peer', who, here: true });
+				this.deliver(who, mate);
+			}
+		}
+
+		stop(say, why) {
+			if (this.ended) return;
+			this.tell({ say, why });
+			this.close();
+		}
+
+		close(code = 1000) {
+			if (this.ended) return;
+			this.ended = true;
+			this.code = code;
+			// Nos derniers mots se chiffrent encore : les lignes se ferment juste après.
+			this.outbox.finally(() => setTimeout(() => this.lines?.close(), 400));
+		}
+
+		// --- À chaque image ---
+
+		tick(now_too = false) {
+			const now = Date.now();
+			if (this.ended || !this.ready || (!now_too && now - this.looked < 100)) return;
+			this.looked = now;
+			this.lines.tick(now);
+			const beat = (every) => { if (now - this.beaten < every) return false; this.beaten = now; return true; };
+			const { reached } = this.lines;
+			if (!reached) return;
+			if (!this.seated) {
+				if (this.seat < 0) {
+					if (now - this.born > GIVE_UP && now - reached > 1500) this.stop('no', 'unknown');
+					else if (beat(KNOCK)) this.shout({ do: 'knock', edition: this.edition, mark: this.mark });
+				} else {
+					if (beat(KNOCK)) this.shout({ do: 'here' });
+					if (this.echo || now - reached > 2500) { this.sit(); this.waited = now; }
+				}
+				return;
+			}
+			this.announce(now);
+			for (const [who, mate] of this.mates) {
+				if (mate.list.length) this.whisper({ do: 'signal', n: mate.count++, list: mate.list.splice(0, 40) }, mate);
+				if (mate.gap && now - mate.gap > GAP) { mate.next = Math.min(...mate.kept.keys()); this.deliver(who, mate); }
+				if (!mate.linked && mate.here && now - mate.seen > ABSENT) { mate.here = false; this.tell({ say: 'peer', who, here: false }); }
+				if (this.returning && !mate.run && now - this.waited > LOST) this.lose(who, 'gone');
+			}
+			// Tant que quelqu'un cherche un chemin, on se signale souvent ; sinon, juste de quoi savoir que les relais nous entendent.
+			if (beat([...this.mates.values()].some((mate) => !mate.linked) ? HERE : PULSE)) this.shout({ do: 'here' });
+		}
+
+		/** À qui a le code. */
+		shout(said) { this.post(said); }
+		/** À cette page seulement. */
+		whisper(said, mate) { if (mate) this.post(said, mate); }
+
+		post(said, mate = null) {
 			if (!this.ready) return;
 			this.outbox = this.outbox.then(async () => {
-				const content = await seal(to ? pair : this.room.key, this.who.id, to, { ...said, run: this.run, born: this.born });
-				const event = { pubkey: this.who.id, created_at: Math.floor(Date.now() / 1000), kind: KIND, tags: [['t', this.room.topic], ...(to ? [['p', to]] : [])], content };
-				const digest = await sha(utf8.encode(JSON.stringify([0, event.pubkey, event.created_at, KIND, event.tags, content])));
-				const text = JSON.stringify(['EVENT', { id: hex(digest), ...event, sig: await sign(this.who, digest) }]);
-				this.recent = [...this.recent, { text, at: Date.now() }].slice(-6);
-				for (const link of this.links) if (link.open && link.line.readyState === 1) link.line.send(text);
+				const to = mate?.id ?? '';
+				const content = await seal(mate ? mate.pair : this.room.key, this.who.id, to, { ...said, run: this.run, born: this.born });
+				this.lines.send(await signed(this.who, KIND, [['t', this.room.topic], ...(to ? [['p', to]] : [])], content));
 			}).catch((error) => console.error(error));
 		}
 
-		// --- L'autre page ---
+		// --- L'annonce d'un salon public ---
+
+		show(card) {
+			const was = this.card !== null;
+			this.card = this.seat === 0 && isFlat(card) ? card : null;
+			this.shown = 0;
+			if (was && !this.card) this.cry({ gone: 1 });
+		}
+
+		/** Complet ou en pleine partie, il se retire de la liste tout de suite. */
+		announce(now) {
+			const free = !this.shut && this.mates.size < this.seats - 1;
+			if (!this.card || (!free && this.away)) return;
+			if (!free) { this.away = true; return this.cry({ gone: 1 }); }
+			if (this.away) this.shown = 0;
+			this.away = false;
+			const players = this.mates.size + 1;
+			if (now - this.shown < SHOW && players === this.players) return;
+			Object.assign(this, { shown: now, players });
+			this.cry({ ...this.card, code: this.name, players, seats: this.seats });
+		}
+
+		cry(said) {
+			if (!this.ready) return;
+			this.outbox = this.outbox.then(async () => this.lines.send(await signed(this.who, KIND_LIST, [['t', this.square]], JSON.stringify(said)), false)).catch((error) => console.error(error));
+		}
+
+		// --- Les autres pages ---
 
 		/** Un événement, tel qu'un relais le donne. Les relais vérifient les signatures ; nous, que son auteur a la clé. */
 		async take(event) {
-			if (this.ended || !isKey(event?.pubkey) || typeof event.content !== 'string' || event.content.length > LONGEST || !Array.isArray(event.tags)) return;
+			if (this.ended || !isKey(event.pubkey) || typeof event.content !== 'string' || event.content.length > LONGEST || !Array.isArray(event.tags)) return;
 			if (this.known.has(event.content)) return; // le même, par un autre relais
 			this.known.add(event.content);
-			if (this.known.size > 600) this.known.delete(this.known.values().next().value);
+			if (this.known.size > 1200) this.known.delete(this.known.values().next().value);
 			const from = event.pubkey;
 			const to = event.tags.find((tag) => tag?.[0] === 'p')?.[1] ?? '';
 			if (to !== '' && (to !== this.who.id || from === this.who.id)) return;
-			let pair = from === this.other ? this.pair : null;
+			let [who, mate] = [...this.mates].find(([, one]) => one.id === from) ?? [-1, null];
+			let pair = mate?.pair;
 			if (to !== '' && !pair) {
-				if (this.seat !== 1 || this.other) return; // seul l'invité entend un inconnu : l'hôte qui lui répond
+				if (this.seat !== -1) return; // seul l'invité entend un inconnu : l'hôte qui lui répond
 				pair = await shared(this.who, from, this.room.raw);
 				if (!pair) return;
 			}
@@ -329,68 +448,157 @@
 			}
 			if (to === '') {
 				if (said.do === 'knock' && this.seat === 0 && this.seated) return this.answer(from, said);
-				if (said.do === 'here' && from === this.other) this.greet(said);
+				if (said.do === 'here' && mate) this.greet(who, mate, said);
 				return;
 			}
-			if (said.do === 'in' && !this.other && !this.seated) {
-				Object.assign(this, { other: from, pair });
-				Object.assign(this.others, { run: said.run, born: said.born, here: true, seen: Date.now() });
-				return this.sit(true);
+			if (this.seat === -1) {
+				if (said.do === 'no') return this.stop('no', reason(said.why));
+				if (said.do !== 'in' || !(said.seat >= 1 && said.seat < SEATS)) return;
+				mate = new Mate(from, pair);
+				Object.assign(mate, { run: said.run, born: said.born, here: true, seen: Date.now() });
+				Object.assign(this, { seat: Math.floor(said.seat), seats: Math.min(Math.max(Number(said.seats) || 2, 2), SEATS) });
+				this.mates.set(0, mate);
+				return this.sit();
 			}
-			if (said.do === 'no' && !this.other && !this.seated) return this.stop('no', reason(said.why));
-			if (from !== this.other || !this.greet(said)) return;
-			if (said.do === 'bye') this.stop('over', reason(said.why));
-			else if (said.do === 'signal' && Number.isSafeInteger(said.n) && Array.isArray(said.list) && said.n >= this.others.next && this.others.kept.size < 64) {
-				this.others.kept.set(said.n, said.list.filter(isFlat).slice(0, 60));
-				this.deliver();
+			if (this.mates.get(who) !== mate || !mate || !this.greet(who, mate, said)) return;
+			if (said.do === 'bye') this.lose(who, reason(said.why));
+			else if (said.do === 'signal' && Number.isSafeInteger(said.n) && Array.isArray(said.list) && said.n >= mate.next && mate.kept.size < 64) {
+				mate.kept.set(said.n, said.list.filter(isFlat).slice(0, 60));
+				this.deliver(who, mate);
 			}
 		}
 
-		/** Quelqu'un frappe au salon : le premier venu de la même version prend la place. */
+		/** Quelqu'un frappe au salon : les premiers venus de la même version prennent les places. */
 		async answer(from, said) {
-			const pair = from === this.other ? this.pair : await shared(this.who, from, this.room.raw);
-			if (!pair) return;
-			const refusal = this.other && from !== this.other ? 'full' : said.edition !== this.edition ? 'edition' : '';
-			if (refusal) return this.whisper({ do: 'no', why: refusal }, from, pair);
-			if (!this.other) {
-				Object.assign(this, { other: from, pair });
+			let [who, mate] = [...this.mates].find(([, one]) => one.id === from) ?? [-1, null];
+			if (!mate) {
+				const pair = await shared(this.who, from, this.room.raw);
+				if (!pair || this.ended) return;
+				mate = new Mate(from, pair);
+				who = Array.from({ length: this.seats - 1 }, (_, n) => n + 1).find((n) => !this.mates.has(n)) ?? -1;
+				const mark = typeof said.mark === 'string' ? said.mark : '';
+				const refusal = said.edition !== this.edition ? 'edition' : mark && this.banned.has(mark) ? 'kicked' : this.shut ? 'playing' : who < 0 ? 'full' : '';
+				if (refusal) return this.whisper({ do: 'no', why: refusal }, mate);
+				mate.mark = mark;
+				this.mates.set(who, mate);
 				this.tell({ say: 'key', key: this.key() }); // pour le retrouver après un rechargement
 			}
-			this.whisper({ do: 'in' });
-			this.greet(said);
+			this.whisper({ do: 'in', seat: who, seats: this.seats }, mate);
+			this.greet(who, mate, said);
+		}
+
+		/** L'hôte libère une place. */
+		free(who, why, ban) {
+			const mate = this.mates.get(who);
+			if (this.seat !== 0 || !mate) return;
+			if (ban && mate.mark) this.banned.add(mate.mark);
+			this.whisper({ do: 'bye', why }, mate);
+			this.mates.delete(who);
+			this.tell({ say: 'key', key: this.key() });
+		}
+
+		/** Il est parti pour de bon. Sans l'hôte, plus de salon ; sans un invité, une place de plus. */
+		lose(who, why) {
+			if (who === 0) return this.stop('over', why);
+			this.mates.delete(who);
+			this.tell({ say: 'gone', who, why });
+			this.tell({ say: 'key', key: this.key() });
 		}
 
 		/** Il est là. Faux si le message vient d'une page qu'il a depuis rechargée. */
-		greet({ run, born }) {
-			const { others } = this;
-			if (run !== others.run) {
-				if (born < others.born) return false;
-				if (others.here) this.tell({ say: 'peer', here: false });
-				Object.assign(others, { run, born, here: false, next: 0, gap: 0 });
-				others.kept.clear();
-				this.count = 0;
-				this.list = [];
+		greet(who, mate, { run, born }) {
+			if (run !== mate.run) {
+				if (born < mate.born) return false;
+				if (mate.here && this.seated) this.tell({ say: 'peer', who, here: false });
+				Object.assign(mate, { run, born, here: false, next: 0, gap: 0, count: 0, list: [] });
+				mate.kept.clear();
 				this.beaten = 0; // se présenter aussitôt
 			}
-			others.seen = Date.now();
-			if (!others.here) { others.here = true; this.tell({ say: 'peer', here: true }); }
+			mate.seen = Date.now();
+			if (!mate.here) {
+				mate.here = true;
+				if (this.seated) this.tell({ say: 'peer', who, here: true });
+			}
 			return true;
 		}
 
 		/** Dans l'ordre : deux relais ne vont pas à la même vitesse. */
-		deliver() {
-			const { others } = this;
-			for (; others.kept.has(others.next); others.next++) {
-				for (const data of others.kept.get(others.next)) this.tell({ say: 'signal', data });
-				others.kept.delete(others.next);
+		deliver(who, mate) {
+			if (!this.seated) return;
+			for (; mate.kept.has(mate.next); mate.next++) {
+				for (const data of mate.kept.get(mate.next)) this.tell({ say: 'signal', who, data });
+				mate.kept.delete(mate.next);
 			}
-			others.gap = others.kept.size ? others.gap || Date.now() : 0;
+			mate.gap = mate.kept.size ? mate.gap || Date.now() : 0;
 		}
+	}
+
+	/**
+	 * Les salons publics du moment. N'importe qui peut écrire sur un relais : une annonce doit être de notre version, bien faite,
+	 * récente et signée ; la liste est bornée, et le jeu contrôle encore ce qu'il en montre.
+	 */
+	class Square {
+		constructor(urls, edition) {
+			this.found = new Map(); // auteur → { card, said, at }
+			this.due = [];
+			this.busy = false;
+			this.turn = 0; // change quand la liste change
+			this.ended = false;
+			square(edition).then((topic) => {
+				this.topic = topic;
+				this.lines = new Lines(urls, 'salons', { kinds: [KIND_LIST], '#t': [topic] }, (event) => this.hear(event));
+				if (this.ended) this.lines.close();
+			});
+		}
+
+		tick() {
+			const now = Date.now();
+			if (this.ended || !this.lines) return;
+			this.lines.tick(now);
+			for (const [from, { at }] of this.found) if (now - at > FORGET) { this.found.delete(from); this.turn++; }
+			if (this.due.length && !this.busy) {
+				this.busy = true;
+				this.check(this.due.shift()).catch((error) => console.error(error)).finally(() => { this.busy = false; });
+			}
+		}
+
+		hear(event) {
+			if (!isKey(event.pubkey) || event.kind !== KIND_LIST || typeof event.content !== 'string' || event.content.length > 400 || typeof event.sig !== 'string'
+				|| !Array.isArray(event.tags) || !event.tags.some((tag) => tag?.[0] === 't' && tag[1] === this.topic)
+				|| !Number.isSafeInteger(event.created_at) || Math.abs(Date.now() / 1000 - event.created_at) > STALE) return;
+			const known = this.found.get(event.pubkey);
+			if (known?.said === event.content) { known.at = Date.now(); return; }
+			if (this.due.length < CROWD && !this.due.some((one) => one.pubkey === event.pubkey && one.content === event.content)) this.due.push(event);
+		}
+
+		/** La signature coûte quelques millisecondes : une par image, et seulement pour ce qui change. */
+		async check(event) {
+			let card;
+			try { card = JSON.parse(event.content); } catch { return; }
+			if (!isFlat(card) || !await verify(event.pubkey, await digestOf(event), event.sig)) return;
+			const known = this.found.get(event.pubkey);
+			if (known && known.made > event.created_at) return; // une vieille annonce, par un relais en retard
+			if (card.gone) {
+				if (this.found.delete(event.pubkey)) this.turn++;
+				return;
+			}
+			const right = CODE.test(card.code) && Number.isInteger(card.seats) && card.seats >= 2 && card.seats <= SEATS && Number.isInteger(card.players) && card.players >= 1 && card.players < card.seats;
+			if (!right || (!known && this.found.size >= CROWD) || [...this.found].some(([from, one]) => from !== event.pubkey && one.card.code === card.code)) return;
+			this.found.set(event.pubkey, { card, said: event.content, at: Date.now(), made: event.created_at });
+			this.turn++;
+		}
+
+		/** Un relais répond : une liste vide veut dire « personne », et non « pas de réseau ». */
+		reached() { return Boolean(this.lines?.reached); }
+		read() { return JSON.stringify([...this.found.values()].map((one) => one.card)); }
+		close() { this.ended = true; this.lines?.close(); }
 	}
 
 	globalThis.jeu_rendezvous = {
 		/** `list` : adresses des relais, en JSON. Rien si le navigateur ne sait pas chiffrer (page sans HTTPS). */
 		open: (list) => (subtle ? new Meeting(JSON.parse(list)) : null),
-		sign, identity, bytesOf, hex, // pour check_relays.mjs
+		/** La liste des salons publics de cette version. */
+		look: (list, edition) => (subtle ? new Square(JSON.parse(list), edition) : null),
+		sign, verify, identity, bytesOf, hex, square, // pour check_relays.mjs
 	};
 })();
