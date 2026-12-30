@@ -22,8 +22,8 @@
 	const GAP = 1500; // ms à attendre un message manquant avant de s'en passer
 	const HOLD = 120; // s où l'on attend un absent
 	const SILENT = 100_000; // ms sans un mot d'un relais : sa ligne est morte
-	const SHOW = 5000; // ms entre deux annonces d'un salon public
-	const FORGET = 15_000; // ms sans annonce : il n'est plus dans la liste
+	const SHOW = 3000; // ms entre deux annonces d'un salon public
+	const FORGET = 10_000; // ms sans annonce : il n'est plus dans la liste
 	const STALE = 300; // s d'écart d'horloge admis pour une annonce
 	const CROWD = 60; // salons dans la liste, au plus
 	const CODE = new RegExp(`^[${SIGNS}]{${LENGTH}}$`);
@@ -177,7 +177,7 @@
 			let line;
 			const lost = () => {
 				if (link.line !== line) return;
-				Object.assign(link, { line: null, open: false, misses: Math.min(link.misses + 1, 6) });
+				Object.assign(link, { line: null, open: false, live: false, misses: Math.min(link.misses + 1, 6) });
 				link.again = Date.now() + 1000 * 2 ** link.misses;
 			};
 			try { line = new WebSocket(link.url); } catch { link.again = Infinity; return; }
@@ -197,9 +197,9 @@
 				let said;
 				try { said = JSON.parse(data); } catch { return; }
 				if (!Array.isArray(said)) return;
-				if (said[0] === 'EOSE') { link.misses = 0; this.reached ||= Date.now(); }
+				if (said[0] === 'EOSE') { link.misses = 0; link.live = true; this.reached ||= Date.now(); }
 				else if (said[0] === 'CLOSED') { link.misses = 5; line.close(); } // celui-ci ne veut pas de nous
-				else if (said[0] === 'EVENT' && typeof said[2] === 'object' && said[2] !== null) this.heard(said[2]);
+				else if (said[0] === 'EVENT' && typeof said[2] === 'object' && said[2] !== null) this.heard(said[2], link.live === true); // avant EOSE : ce que le relais a gardé
 			};
 		}
 
@@ -217,8 +217,8 @@
 
 	const digestOf = (event) => sha(utf8.encode(JSON.stringify([0, event.pubkey, event.created_at, event.kind, event.tags, event.content])));
 	/** Un événement signé, prêt à partir. */
-	async function signed(who, kind, tags, content) {
-		const event = { pubkey: who.id, created_at: Math.floor(Date.now() / 1000), kind, tags, content };
+	async function signed(who, kind, tags, content, at = Math.floor(Date.now() / 1000)) {
+		const event = { pubkey: who.id, created_at: at, kind, tags, content };
 		const digest = await digestOf(event);
 		return JSON.stringify(['EVENT', { id: hex(digest), ...event, sig: await sign(who, digest) }]);
 	}
@@ -250,6 +250,9 @@
 			this.shut = false; // une partie est en cours : seuls ceux qui en sont peuvent revenir
 			this.card = null; // salon public : ce qui s'en annonce
 			this.shown = 0;
+			this.stamp = 0; // l'heure de notre dernière annonce, en s : chacune est plus récente que la précédente
+			this.farewell = ''; // de quoi la retirer, signé d'avance : une page qui se ferme n'a plus le temps de rien calculer
+			this.cries = 0;
 			this.seat = -1;
 			this.seated = false;
 			this.known = new Set();
@@ -345,6 +348,7 @@
 			if (this.ended) return;
 			this.ended = true;
 			this.code = code;
+			if (code !== 4001) this.hush(); // pris dans un autre onglet, le salon vit toujours
 			// Nos derniers mots se chiffrent encore : les lignes se ferment juste après.
 			this.outbox.finally(() => setTimeout(() => this.lines?.close(), 400));
 		}
@@ -400,14 +404,14 @@
 			const was = this.card !== null;
 			this.card = this.seat === 0 && isFlat(card) ? card : null;
 			this.shown = 0;
-			if (was && !this.card) this.cry({ gone: 1 });
+			if (was && !this.card) this.hush();
 		}
 
 		/** Complet ou en pleine partie, il se retire de la liste tout de suite. */
 		announce(now) {
 			const free = !this.shut && this.mates.size < this.seats - 1;
 			if (!this.card || (!free && this.away)) return;
-			if (!free) { this.away = true; return this.cry({ gone: 1 }); }
+			if (!free) { this.away = true; return this.hush(); }
 			if (this.away) this.shown = 0;
 			this.away = false;
 			const players = this.mates.size + 1;
@@ -418,7 +422,26 @@
 
 		cry(said) {
 			if (!this.ready) return;
-			this.outbox = this.outbox.then(async () => this.lines.send(await signed(this.who, KIND_LIST, [['t', this.square]], JSON.stringify(said)), false)).catch((error) => console.error(error));
+			const turn = ++this.cries;
+			this.outbox = this.outbox.then(async () => {
+				const sign_ = (what) => {
+					this.stamp = Math.max(Math.floor(Date.now() / 1000), this.stamp + 1);
+					return signed(this.who, KIND_LIST, [['t', this.square]], JSON.stringify(what), this.stamp);
+				};
+				const card = await sign_(said);
+				const farewell = await sign_({ gone: 1 });
+				if (turn !== this.cries) return; // retirée entre-temps
+				this.farewell = farewell;
+				this.lines.send(card, false);
+			}).catch((error) => console.error(error));
+		}
+
+		/** Hors de la liste, sur-le-champ et sans rien attendre : la page se ferme peut-être. */
+		hush() {
+			this.cries++;
+			this.shown = 0; // si la page revient, elle s'annonce de nouveau
+			if (this.farewell) this.lines.send(this.farewell, false);
+			this.farewell = '';
 		}
 
 		// --- Les autres pages ---
@@ -535,18 +558,21 @@
 
 	/**
 	 * Les salons publics du moment. N'importe qui peut écrire sur un relais : une annonce doit être de notre version, bien faite,
-	 * récente et signée ; la liste est bornée, et le jeu contrôle encore ce qu'il en montre.
+	 * signée, dite à l'instant et plus récente que la précédente du même hôte ; la liste est bornée, et le jeu contrôle encore ce qu'il en montre.
 	 */
 	class Square {
 		constructor(urls, edition) {
-			this.found = new Map(); // auteur → { card, said, at }
+			this.found = new Map(); // auteur → { card, at }
+			this.last = new Map(); // auteur → heure de sa dernière annonce, retrait compris : rien de plus vieux ne la fait revenir
 			this.due = [];
 			this.busy = false;
 			this.turn = 0; // change quand la liste change
 			this.ended = false;
 			square(edition).then((topic) => {
 				this.topic = topic;
-				this.lines = new Lines(urls, 'salons', { kinds: [KIND_LIST], '#t': [topic] }, (event) => this.hear(event));
+				this.lines = new Lines(urls, 'salons', { kinds: [KIND_LIST], '#t': [topic], limit: 1 },
+					// Éphémères, ces annonces sont pourtant gardées par plusieurs relais, longtemps après le salon : seul le direct compte.
+					(event, live) => { if (live) this.hear(event); });
 				if (this.ended) this.lines.close();
 			});
 		}
@@ -566,37 +592,51 @@
 			if (!isKey(event.pubkey) || event.kind !== KIND_LIST || typeof event.content !== 'string' || event.content.length > 400 || typeof event.sig !== 'string'
 				|| !Array.isArray(event.tags) || !event.tags.some((tag) => tag?.[0] === 't' && tag[1] === this.topic)
 				|| !Number.isSafeInteger(event.created_at) || Math.abs(Date.now() / 1000 - event.created_at) > STALE) return;
-			const known = this.found.get(event.pubkey);
-			if (known?.said === event.content) { known.at = Date.now(); return; }
-			if (this.due.length < CROWD && !this.due.some((one) => one.pubkey === event.pubkey && one.content === event.content)) this.due.push(event);
+			if (event.created_at <= this.last.get(event.pubkey)) return; // la même par un autre relais, ou une vieille
+			if (this.due.length < CROWD * 2 && !this.due.some((one) => one.sig === event.sig && one.pubkey === event.pubkey && one.created_at === event.created_at)) this.due.push(event);
 		}
 
-		/** La signature coûte quelques millisecondes : une par image, et seulement pour ce qui change. */
+		/** La signature coûte quelques millisecondes : une par image. */
 		async check(event) {
 			let card;
 			try { card = JSON.parse(event.content); } catch { return; }
 			if (!isFlat(card) || !await verify(event.pubkey, await digestOf(event), event.sig)) return;
+			if (event.created_at <= this.last.get(event.pubkey)) return;
+			this.last.delete(event.pubkey);
+			this.last.set(event.pubkey, event.created_at);
+			if (this.last.size > CROWD * 10) this.last.delete(this.last.keys().next().value);
 			const known = this.found.get(event.pubkey);
-			if (known && known.made > event.created_at) return; // une vieille annonce, par un relais en retard
 			if (card.gone) {
 				if (this.found.delete(event.pubkey)) this.turn++;
 				return;
 			}
 			const right = CODE.test(card.code) && Number.isInteger(card.seats) && card.seats >= 2 && card.seats <= SEATS && Number.isInteger(card.players) && card.players >= 1 && card.players < card.seats;
 			if (!right || (!known && this.found.size >= CROWD) || [...this.found].some(([from, one]) => from !== event.pubkey && one.card.code === card.code)) return;
-			this.found.set(event.pubkey, { card, said: event.content, at: Date.now(), made: event.created_at });
-			this.turn++;
+			this.found.set(event.pubkey, { card, said: event.content, at: Date.now() });
+			if (known?.said !== event.content) this.turn++;
 		}
 
-		/** Un relais répond : une liste vide veut dire « personne », et non « pas de réseau ». */
-		reached() { return Boolean(this.lines?.reached); }
+		/** Un relais répond, et chacun a eu le temps de s'annoncer : une liste vide veut dire « personne ». */
+		reached() { return Boolean(this.lines?.reached) && Date.now() - this.lines.reached > SHOW + 500; }
 		read() { return JSON.stringify([...this.found.values()].map((one) => one.card)); }
 		close() { this.ended = true; this.lines?.close(); }
 	}
 
+	const open_ = new Set();
+	/** La page se ferme ou se recharge : ses salons quittent la liste avec elle. */
+	const vanish = () => { for (const one of open_) if (one.ended) open_.delete(one); else one.hush(); };
+	globalThis.addEventListener?.('pagehide', vanish);
+
 	globalThis.jeu_rendezvous = {
 		/** `list` : adresses des relais, en JSON. Rien si le navigateur ne sait pas chiffrer (page sans HTTPS). */
-		open: (list) => (subtle ? new Meeting(JSON.parse(list)) : null),
+		open: (list) => {
+			if (!subtle) return null;
+			for (const one of open_) if (one.ended) open_.delete(one);
+			const made = new Meeting(JSON.parse(list));
+			open_.add(made);
+			return made;
+		},
+		vanish,
 		/** La liste des salons publics de cette version. */
 		look: (list, edition) => (subtle ? new Square(JSON.parse(list), edition) : null),
 		sign, verify, identity, bytesOf, hex, square, // pour check_relays.mjs
