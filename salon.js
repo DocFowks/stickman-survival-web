@@ -375,7 +375,7 @@
 			}
 			this.announce(now);
 			for (const [who, mate] of this.mates) {
-				if (mate.list.length) this.whisper({ do: 'signal', n: mate.count++, list: mate.list.splice(0, 40) }, mate);
+				if (mate.list.length) this.whisper({ do: 'signal', n: mate.count++, page: mate.run, list: mate.list.splice(0, 40) }, mate);
 				if (mate.gap && now - mate.gap > GAP) { mate.next = Math.min(...mate.kept.keys()); this.deliver(who, mate); }
 				if (!mate.linked && mate.here && now - mate.seen > ABSENT) { mate.here = false; this.tell({ say: 'peer', who, here: false }); }
 				if (this.returning && !mate.run && now - this.waited > LOST) this.lose(who, 'gone');
@@ -446,12 +446,10 @@
 
 		// --- Les autres pages ---
 
-		/** Un événement, tel qu'un relais le donne. Les relais vérifient les signatures ; nous, que son auteur a la clé. */
+		/** Un événement, tel qu'un relais le donne. Un relais peut mentir : on vérifie la clé du salon, puis la signature. */
 		async take(event) {
 			if (this.ended || !isKey(event.pubkey) || typeof event.content !== 'string' || event.content.length > LONGEST || !Array.isArray(event.tags)) return;
 			if (this.known.has(event.content)) return; // le même, par un autre relais
-			this.known.add(event.content);
-			if (this.known.size > 1200) this.known.delete(this.known.values().next().value);
 			const from = event.pubkey;
 			const to = event.tags.find((tag) => tag?.[0] === 'p')?.[1] ?? '';
 			if (to !== '' && (to !== this.who.id || from === this.who.id)) return;
@@ -464,6 +462,9 @@
 			}
 			const said = await open(to ? pair : this.room.key, from, to, event.content);
 			if (this.ended || !said || typeof said.run !== 'string' || !Number.isFinite(said.born)) return;
+			if (typeof event.sig !== 'string' || !await verify(from, await digestOf(event), event.sig) || this.ended || this.known.has(event.content)) return;
+			this.known.add(event.content); // le même, reçu de deux relais à la fois, ne compte qu'une fois
+			if (this.known.size > 1200) this.known.delete(this.known.values().next().value);
 			if (from === this.who.id) {
 				if (said.run === this.run) this.echo = true;
 				else if (said.born > this.born) this.close(4001);
@@ -471,7 +472,7 @@
 			}
 			if (to === '') {
 				if (said.do === 'knock' && this.seat === 0 && this.seated) return this.answer(from, said);
-				if (said.do === 'here' && mate) this.greet(who, mate, said);
+				if (said.do === 'here' && mate && this.mates.get(who) === mate) this.greet(who, mate, said);
 				return;
 			}
 			if (this.seat === -1) {
@@ -485,6 +486,7 @@
 			}
 			if (this.mates.get(who) !== mate || !mate || !this.greet(who, mate, said)) return;
 			if (said.do === 'bye') this.lose(who, reason(said.why));
+			else if (said.page && said.page !== this.run) return; // pour la page d'avant, qu'un relais redit : elle défaisait la liaison neuve
 			else if (said.do === 'signal' && Number.isSafeInteger(said.n) && Array.isArray(said.list) && said.n >= mate.next && mate.kept.size < 64) {
 				mate.kept.set(said.n, said.list.filter(isFlat).slice(0, 60));
 				this.deliver(who, mate);
